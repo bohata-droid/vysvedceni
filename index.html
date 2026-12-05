@@ -62,7 +62,7 @@ button:disabled,select:disabled{opacity:.55;cursor:default}.primary{background:v
   <div class="grid" id="details"></div>
 </section>
 <section class="card">
-  <label class="check"><input type="checkbox" id="confirmed" required><span>Zkontroloval(a) jsem jméno, hodnocení, pořadí předmětů, původní data vydání a ručně doplněné údaje.</span></label>
+  <label class="check"><input type="checkbox" id="confirmed" required><span>Zkontroloval(a) jsem jméno, hodnocení, pořadí předmětů, původní data vydání a údaje o řediteli a učiteli.</span></label>
   <div class="actions">
     <button class="primary" type="submit" id="generate">Vytvořit PDF k tisku</button>
     <a class="download" id="download" download="stejnopis-vysvedceni.pdf" hidden>Stáhnout PDF</a>
@@ -323,6 +323,54 @@ function edit() {
   invalidate();
 }
 
+// Where a handover day is unknown, the calendar year of the handover is left open.
+const principals = [
+  // https://www.arcig.cz/skola/historie/ and the historical list of directors
+  ['1992-09-01','1993-12-31','RNDr. Petr Kolář','1992–1994'],
+  ['1995-01-01','1995-12-31','RNDr. Martin Slavík','1994–1996'],
+  // The school announcement and the 2000 ČŠI report use RNDr. in his term.
+  ['1997-01-01','2003-07-23','RNDr. Pavel Křížek','1996–2003'],
+  // https://old.arcig.cz/clanky/2003/novy-reditel-gymnazia
+  ['2003-07-24','2020-04-29','Ing. Mgr. Richard Mašek','24. 7. 2003 – 29. 4. 2020'],
+  // https://www.arcig.cz/wp-content/uploads/2025/06/vyrocni-zprava-2019-2020.pdf
+  ['2020-04-30','2020-08-30','PhDr. Mgr. Ondřej Mrzílek','30. 4. – 30. 8. 2020'],
+  ['2020-08-31','2026-12-05','PhDr. Mgr. Ondřej Mrzílek, MBA','od 31. 8. 2020']
+];
+
+const principalChoices = new Map(principals.map(([, ,name,period],index) => [
+  'principal-'+index,{name, label:name+' · '+period}
+]));
+
+function principalForTerm(schoolYear, originalDate, term) {
+  const [start,end] = schoolYear.split('/').map(Number);
+  if (!/^\d{4}\/\d{4}$/.test(schoolYear) || end !== start + 1) return '';
+  const firstDay = start + '-09-01';
+  const lastDay = end + '-08-31';
+  const useDate = originalDate >= firstDay && originalDate <= lastDay;
+  const from = useDate ? originalDate : term === 0 ? firstDay : end + '-02-01';
+  const through = useDate ? originalDate : term === 0 ? end + '-01-31' : lastDay;
+  return principals.find(([since,until]) => since <= from && through <= until)?.[2] ?? '';
+}
+
+function updatePrincipal(term) {
+  const choice = val('head-choice'+term);
+  const input = element('head'+term);
+  const note = element('head-note'+term);
+  if (choice === 'manual') {
+    note.textContent = 'Zadejte nebo upravte údaj podle prvopisu.';
+    return;
+  }
+  if (choice !== 'auto') {
+    input.value = principalChoices.get(choice).name;
+    note.textContent = 'Vybráno ze seznamu. Ověřte podle prvopisu.';
+    return;
+  }
+  input.value = principalForTerm(val('school-year'),val('original-date'+term),term);
+  note.textContent = input.value
+    ? 'Předvyplněno podle období. Ověřte podle prvopisu.'
+    : 'Jméno a tituly doplňte podle prvopisu.';
+}
+
 function loadReview(record) {
   edit();
   const identity = element('identity');
@@ -353,9 +401,31 @@ function loadReview(record) {
     field(term,'absent'+i,'Zameškané hodiny celkem',record.absent[i],{type:'number',required:true});
     field(term,'unexcused'+i,'Z toho neomluvené',record.unexcused[i],{type:'number',required:true});
     field(term,'original-date'+i,'Původní datum vydání',record.separateDates[i],{type:'date',required:true});
-    field(term,'head'+i,'Jméno ředitele či ředitelky');
+    const principalChoice = field(term,'head-choice'+i,'Výběr ředitele či ředitelky','auto',{
+      choices:Object.fromEntries([
+        ['auto','Automaticky podle období'],
+        ...[...principalChoices].map(([key,{label}])=>[key,label]),
+        ['manual','Zadat vlastní údaj']
+      ])
+    });
+    const principal = field(term,'head'+i,'Jméno a tituly ředitele či ředitelky');
+    const note = document.createElement('span');
+    note.className = 'small';
+    note.id = 'head-note'+i;
+    principal.parentElement.append(note);
+    principal.setAttribute('aria-describedby',note.id);
+    principalChoice.addEventListener('change',()=>{
+      edit();
+      updatePrincipal(i);
+      if (principalChoice.value === 'manual') principal.focus();
+    });
+    principal.addEventListener('input',()=>{
+      principalChoice.value = 'manual';
+      updatePrincipal(i);
+    });
     field(term,'teacher'+i,'Jméno třídního učitele či učitelky');
     terms.append(term);
+    updatePrincipal(i);
   }
   const details = element('details');
   details.replaceChildren();
@@ -428,7 +498,14 @@ element('add-subject').onclick = () => {
   paintSubjects();
   element('subjects').lastElementChild.cells[0].firstChild.focus();
 };
-form.addEventListener('input', event => { if (event.target !== confirmation) edit(); });
+form.addEventListener('input', event => {
+  if (event.target === confirmation) return;
+  edit();
+  for (let i=0; i<2; i++) {
+    if (element('head-choice'+i).value === 'auto' &&
+      (event.target.id === 'school-year' || event.target.id === 'original-date'+i)) updatePrincipal(i);
+  }
+});
 form.addEventListener('change', event => {
   if (event.target.id !== 'grammar') return;
   const gender = event.target.value;
