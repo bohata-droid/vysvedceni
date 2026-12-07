@@ -32,13 +32,14 @@ button:disabled,select:disabled{opacity:.55;cursor:default}.primary{background:v
 <header class="mast">
 <p class="school">Arcibiskupské gymnázium</p>
 <h1>Stejnopis vysvědčení</h1>
-<p>Načtěte katalogový list, vyberte ročník a zkontrolujte údaje před tiskem.</p>
+<p>Načtěte katalogový list nebo vyplňte prázdný formulář ručně.</p>
 </header>
 <section class="card" aria-label="Katalogový list a ročník">
   <div class="intake">
-    <label for="catalog">Katalogový list (PDF)<input type="file" id="catalog" accept=".pdf,application/pdf"></label>
+    <label for="catalog">Katalogový list s kartou žáka nebo jen se známkami (PDF)<input type="file" id="catalog" accept=".pdf,application/pdf"></label>
     <label for="year">Ročník<select id="year" disabled><option value="">Nejprve vyberte PDF</option></select></label>
   </div>
+  <div class="actions"><button type="button" id="start-manual">Vyplnit prázdný formulář</button></div>
   <p class="notice" id="load-status" role="status">PDF katalogu se zpracuje přímo v prohlížeči.</p>
 </section>
 <form id="review" hidden>
@@ -49,6 +50,7 @@ button:disabled,select:disabled{opacity:.55;cursor:default}.primary{background:v
 <section class="card">
   <h2>Hodnocení a docházka</h2>
   <p class="small">Volitelné předměty jsou ve vzoru vysvědčení mezi povinnými. Šipkami lze upravit pořadí podle prvopisu.</p>
+  <p class="small" id="manual-marks-help" hidden>Známky z předmětů můžete zadat slovně nebo jako 1–5, A, U či N.</p>
   <div class="scroll"><table>
     <colgroup><col style="width:29%"><col style="width:17%"><col style="width:17%"><col style="width:17%"><col style="width:20%"></colgroup>
     <thead><tr><th>Předmět</th><th>Skupina</th><th>I. pololetí</th><th>II. pololetí</th><th>Pořadí</th></tr></thead>
@@ -161,10 +163,43 @@ function displayName(value) {
   return words.slice(firstGiven).join(' ') + ' ' + surname;
 }
 
-function readCatalog(items) {
-  const text = items.filter(item => item.str && item.str.trim()).map(item => ({
+function positionedText(items) {
+  return items.filter(item => item.str && item.str.trim()).map(item => ({
     text:normalize(item.str), x:item.transform[4], y:item.transform[5], w:item.width
   }));
+}
+
+function pupilId(value) {
+  const compact = value.replace(/[\s/]/g,'');
+  return /^\d{9,10}$/.test(compact) ? compact : '';
+}
+
+function readPupilCard(items) {
+  const text = positionedText(items);
+  const birthLabel = text.find(item => /^narozen(?:a)?\s*:/i.test(item.text));
+  const placePattern = /^(místo narození|místo)\s*:\s*(.*)$/i;
+  const placeLabel = text.find(item => {
+    const match = placePattern.exec(item.text);
+    return match && (fold(match[1]) === 'místo narození' ||
+      (birthLabel && item.x > birthLabel.x && Math.abs(item.y-birthLabel.y) < 2));
+  });
+  const idLabel = text.find(item => /^rodné číslo(?:\s*[:\d]|$)/i.test(item.text));
+  if (!placeLabel || !idLabel) return null;
+
+  function toRight(label, limit) {
+    return text.filter(item => item.x >= label.x+label.w-2 && item.x < limit &&
+      Math.abs(item.y-label.y) < 1.4).sort((a,b)=>a.x-b.x).map(item=>item.text).join(' ');
+  }
+  const nextSection = text.find(item => item.x > placeLabel.x && /^vzdělávací program$/i.test(item.text));
+  const place = normalize(placePattern.exec(placeLabel.text)[2] ||
+    toRight(placeLabel,nextSection?.x ?? placeLabel.x + 168));
+  const idText = idLabel.text + ' ' + toRight(idLabel,idLabel.x+130);
+  const id = pupilId(idText.match(/\b\d{6}\s*\/?\s*\d{3,4}\b/)?.[0] ?? '');
+  return id && /\p{L}/u.test(place) ? {id,place} : null;
+}
+
+function readCatalog(items) {
+  const text = positionedText(items);
   function below(label, right) {
     return text.filter(item => item.y < label.y - 5 && item.y > label.y - 28 &&
       item.x >= label.x - 3 && item.x < right).sort((a,b) => a.x-b.x).map(item => item.text).join(' ');
@@ -272,7 +307,13 @@ const confirmation = element('confirmed');
 const download = element('download');
 const openPdf = element('open-pdf');
 const pdfReader = globalThis.pdfjsLib;
+const totalMarks = {V:'prospěl s vyznamenáním',P:'prospěl','5':'neprospěl',N:'nehodnocen'};
+const blankReview = {
+  name:'', gender:'', nationalId:'', birth:'', birthplace:'', schoolYear:'', className:'', rollNumber:'',
+  conduct:['',''], result:['',''], absent:['',''], unexcused:['',''], separateDates:['',''], subjects:[]
+};
 let loadSequence = 0;
+let reviewRevision = 0;
 let records = [];
 let subjectRows = [];
 let pdfUrl = '';
@@ -319,6 +360,7 @@ function invalidate() {
 }
 
 function edit() {
+  reviewRevision++;
   confirmation.checked = false;
   invalidate();
 }
@@ -371,29 +413,38 @@ function updatePrincipal(term) {
     : 'Jméno a tituly doplňte podle prvopisu.';
 }
 
-function loadReview(record) {
+function loadReview(record = blankReview) {
   edit();
+  const manual = record === blankReview;
   const identity = element('identity');
   identity.replaceChildren();
   field(identity,'full-name','Jméno a příjmení',record.name,{required:true,wide:true});
-  field(identity,'grammar','Tvar hodnocení',record.gender,{choices:{m:'Mužský',f:'Ženský'}});
+  const grammar = {m:'Mužský',f:'Ženský'};
+  field(identity,'grammar','Tvar hodnocení',record.gender,{
+    choices:manual ? {'':'Vyberte tvar',...grammar} : grammar, required:manual
+  });
   field(identity,'national-id','Rodné číslo',record.nationalId,{required:true});
   field(identity,'birth','Datum narození',record.birth,{type:'date',required:true});
-  field(identity,'birthplace','Místo narození','',{required:true});
+  const birthplace = field(identity,'birthplace','Místo narození',record.birthplace,{required:true});
+  if (!record.birthplace) birthplace.placeholder = 'Doplňte podle prvopisu';
   field(identity,'school-year','Školní rok',record.schoolYear,{required:true,pattern:'[0-9]{4}/[0-9]{4}'});
+  if (manual) {
+    const grade = field(identity,'manual-grade','Ročník','',{type:'number',required:true});
+    grade.min = '1';
+    grade.max = '8';
+  }
   field(identity,'class-name','Třída nebo oddělení',record.className,{required:true});
   field(identity,'roll-number','Číslo v třídním výkazu',record.rollNumber,{type:'number',required:true});
 
   const terms = element('terms');
   terms.replaceChildren();
-  const totals = {V:'prospěl s vyznamenáním',P:'prospěl','5':'neprospěl',N:'nehodnocen'};
   for (let i=0; i<2; i++) {
     const term = document.createElement('fieldset');
     const legend = document.createElement('legend');
     legend.textContent = i === 0 ? 'I. pololetí' : 'II. pololetí';
     term.append(legend);
     const conduct = expanded(record.conduct[i],conductMarks,record.gender);
-    const result = expanded(record.result[i],totals,record.gender);
+    const result = expanded(record.result[i],totalMarks,record.gender);
     const conductField = field(term,'conduct'+i,'Chování',conduct ?? '',{required:true});
     const resultField = field(term,'total'+i,'Celkové hodnocení',result ?? '',{required:true});
     if (conduct === null) conductField.placeholder = 'Ověřte kód ' + record.conduct[i];
@@ -432,8 +483,10 @@ function loadReview(record) {
   field(details,'prior','Uznané předchozí dosažené vzdělání','',{multiline:true,wide:true});
   field(details,'awards','Ocenění','',{multiline:true,wide:true});
   const missing = record.separateDates.filter(value=>!value).length;
-  notice(loadStatus, missing ? 'Katalog byl načten. Doplňte chybějící původní datum vydání.' :
-    'Katalog byl načten. Datum narození odvozené z rodného čísla a původní data vydání si můžete upravit.');
+  const dateStatus = missing ? 'Doplňte chybějící původní datum vydání.' :
+    'Zkontrolujte datum narození a původní data vydání.';
+  notice(loadStatus, manual ? 'Ruční vyplnění bez katalogového listu.' : dateStatus + ' ' + record.birthplaceStatus);
+  element('manual-marks-help').hidden = !manual;
   subjectRows = record.subjects.map(source => ({
     ...source, marks:source.codes.map(code => expanded(code,subjectMarks,record.gender))
   }));
@@ -520,9 +573,21 @@ yearSelect.onchange = () => {
   if (!form.hidden) loadReview(records[Number(yearSelect.value)]);
   else invalidate();
 };
+element('start-manual').onclick = () => {
+  loadSequence++;
+  records = [];
+  element('catalog').value = '';
+  yearSelect.replaceChildren(new Option('Nejprve vyberte PDF',''));
+  yearSelect.disabled = true;
+  loadReview();
+  form.hidden = false;
+  element('start-manual').textContent = 'Nový prázdný formulář';
+  element('full-name').focus();
+};
 element('catalog').onchange = async event => {
   const sequence = ++loadSequence;
   const file = event.target.files[0];
+  element('start-manual').textContent = 'Vyplnit prázdný formulář';
   records = [];
   yearSelect.replaceChildren(new Option('Nejprve vyberte PDF',''));
   yearSelect.disabled = true;
@@ -543,16 +608,26 @@ element('catalog').onchange = async event => {
     task = pdfReader.getDocument({data:new Uint8Array(await file.arrayBuffer()), isEvalSupported:false});
     const pdf = await task.promise;
     const available = [];
+    const cards = [];
     for (let i=1; i<=pdf.numPages; i++) {
       const page = await pdf.getPage(i);
-      available.push(...(readCatalog((await page.getTextContent()).items) ?? []));
+      const {items} = await page.getTextContent();
+      available.push(...(readCatalog(items) ?? []));
+      const card = readPupilCard(items);
+      if (card) cards.push(card);
     }
     if (!available.length) throw new Error('Z PDF se nepodařilo načíst tabulku katalogového listu. Vyberte PDF export ve formátu dodaného vzoru s označitelným textem.');
     if (sequence !== loadSequence) return;
     if (new Set(available.map(record=>record.nationalId+'|'+record.name)).size !== 1) {
       throw new Error('PDF obsahuje katalogové listy více žáků. Vyberte soubor s údaji jednoho žáka.');
     }
-    records = available;
+    const id = pupilId(available[0].nationalId);
+    const matchingPlaces = [...new Set(cards.filter(card=>card.id === id).map(card=>card.place))];
+    const birthplace = matchingPlaces.length === 1 ? matchingPlaces[0] : '';
+    const birthplaceStatus = birthplace ? 'Místo narození je převzaté z karty žáka.' :
+      cards.length ? 'Místo narození se z karty nepodařilo jednoznačně přiřadit. Doplňte ho ručně.' :
+      'Pokud v PDF chybí karta žáka s místem narození, doplňte místo ručně.';
+    records = available.map(record=>({...record,birthplace,birthplaceStatus}));
     yearSelect.replaceChildren(new Option('Vyberte ročník',''));
     records.forEach((record,index) => yearSelect.add(new Option(record.grade + '. ročník · ' + record.className + ' · ' + record.schoolYear,index)));
     yearSelect.disabled = false;
@@ -573,12 +648,13 @@ function formatBirth(value) {
     .format(new Date(value + 'T12:00:00Z'));
 }
 
-async function makePdf(record) {
+async function makePdf(grade, manual) {
   const {PDFDocument,rgb} = globalThis.PDFLib;
   const data = Object.fromEntries([...form.querySelectorAll('input[id],select[id],textarea[id]')]
     .map(input => [input.id,val(input.id)]));
+  const markText = (value, marks) => manual ? expanded(value,marks,data.grammar) ?? value : value;
   const groups = ['Povinné','Nepovinné'].map(group=>subjectRows.filter(row=>row.group===group)
-    .map(row=>({label:normalize(row.label),marks:row.marks.map(mark=>normalize(mark ?? ''))})));
+    .map(row=>({label:normalize(row.label),marks:row.marks.map(mark=>markText(normalize(mark ?? ''),subjectMarks))})));
   if (!groups[0].length) throw new Error('Doplňte alespoň jeden povinný předmět.');
   if (groups[0].length > 18 || groups[1].length > 3) throw new Error('Do vzoru se vejde nejvýše 18 povinných a 3 nepovinné předměty. Zkontrolujte počet řádků.');
   if (groups.flat().some(row=>!row.label)) throw new Error('Doplňte názvy všech předmětů.');
@@ -619,6 +695,7 @@ async function makePdf(record) {
     if (lines.length > maxLines) throw new Error('Text ocenění nebo předchozího vzdělání je delší, než se vejde do formuláře.');
     lines.forEach((line,i)=>put(back,line,57,y+i*12,465,10.5,false));
   }
+  put(front,'STEJNOPIS',291.4,210,220,21);
   put(front,data['school-year'],203,168.6,160);
   put(front,data['class-name'],466,168.6,124);
   put(front,data['full-name'],294,269.0,352,15.6);
@@ -626,10 +703,10 @@ async function makePdf(record) {
   put(front,data['national-id'],449,290.8,158);
   put(front,data.birthplace,216,310.2,146);
   put(front,data['roll-number'],478,310.2,98);
-  put(front,record.grade+'.',424,366.4,100,12);
+  put(front,grade+'.',424,366.4,100,12);
   for (let i=0; i<2; i++) {
-    put(front,data['conduct'+i],[323,462][i],416.6,126);
-    put(back,data['total'+i],[327,464][i],180.6,124);
+    put(front,markText(data['conduct'+i],conductMarks),[323,462][i],416.6,126);
+    put(back,markText(data['total'+i],totalMarks),[327,464][i],180.6,124);
     put(back,data['absent'+i],[327,464][i],214.3,124);
     put(back,data['unexcused'+i],[327,464][i],230.8,124);
     put(back,dateText(data['original-date'+i]),[181,421][i],494.6,203);
@@ -658,7 +735,7 @@ async function makePdf(record) {
   putRows(back,groups[1],3,[51,255.1,393,532.1],103.4,16.49);
   const verification = 'Tento stejnopis souhlasí s prvopisem. Vystaveno dne: ' + issueDate();
   for (const page of [front,back]) put(page,verification,page.getWidth()/2,819.8,490,12);
-  pdf.setTitle('Stejnopis vysvědčení · ' + record.grade + '. ročník');
+  pdf.setTitle('Stejnopis vysvědčení · ' + grade + '. ročník');
   return new Blob([await pdf.save()],{type:'application/pdf'});
 }
 
@@ -667,16 +744,18 @@ form.onsubmit = async event => {
   invalidate();
   const button = element('generate');
   const sequence = loadSequence;
+  const revision = reviewRevision;
   const selection = yearSelect.value;
   button.disabled = true;
   try {
-    const blob = await makePdf(records[Number(selection)]);
-    if (!confirmation.checked || sequence !== loadSequence || selection !== yearSelect.value) return;
+    const grade = selection ? records[Number(selection)].grade : Number(val('manual-grade'));
+    const blob = await makePdf(grade,selection === '');
+    if (!confirmation.checked || sequence !== loadSequence || revision !== reviewRevision || selection !== yearSelect.value) return;
     pdfUrl = URL.createObjectURL(blob);
     for (const link of [download,openPdf]) { link.href = pdfUrl; link.hidden = false; }
     notice(resultStatus,'PDF je připravené. Obsahuje dvě strany ve formátu vzoru.');
   } catch(error) {
-    if (sequence === loadSequence) notice(resultStatus,error.message,true);
+    if (sequence === loadSequence && revision === reviewRevision) notice(resultStatus,error.message,true);
   } finally { button.disabled = false; }
 };
 
