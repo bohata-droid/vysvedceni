@@ -204,7 +204,7 @@ function readCatalog(items) {
     return text.filter(item => item.y < label.y - 5 && item.y > label.y - 28 &&
       item.x >= label.x - 3 && item.x < right).sort((a,b) => a.x-b.x).map(item => item.text).join(' ');
   }
-  const header = text.find(item => fold(item.text) === 'katalogový list');
+  const header = text.find(item => /^katalogový list(?: \(\d+\. strana\))?$/i.test(item.text));
   if (!header) return null;
   const nameLabel = text.find(item => fold(item.text) === 'příjmení a jméno');
   const idLabel = text.find(item => fold(item.text) === 'rodné číslo');
